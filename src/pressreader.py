@@ -1,4 +1,5 @@
 import sys
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Optional
 from urllib.parse import urlparse
@@ -21,9 +22,17 @@ UNCONFIRMED_ACCESS_MESSAGE = (
 )
 
 LOGIN_OUTCOME_TIMEOUT = 15000
+CLOUDFLARE_CHALLENGE_TIMEOUT = 15000
 ACCESS_COUNTDOWN_TIMEOUT = 5000
 HOTSPOT_DIALOG_TIMEOUT = 2000
 LOGOUT_TIMEOUT = 5000
+
+
+@dataclass
+class SignInLog:
+    statuses: list[int] = field(default_factory=list)
+    access_denied: bool = False
+    cloudflare_challenge: bool = False
 
 
 @handle_errors
@@ -72,10 +81,10 @@ def login_pressreader(p: Page, pressreader_auth: tuple[str, str]):
     submit_button = p.wait_for_selector(
         "xpath=//div[@class='pop-group']/a[@role='link']"
     )
-    sign_in_statuses = subscribe_to_login_event(p)
+    sign_in_log = subscribe_to_login_event(p)
     submit_button.click()
 
-    wait_for_login_outcome(p, sign_in_statuses)
+    wait_for_login_outcome(p, sign_in_log)
 
 
 def handle_publication_button(p: Page, timeout: Optional[int] = None):
@@ -168,31 +177,49 @@ def logout_pressreader(p: Page):
         logging.debug("PressReader logout did not complete")
 
 
-def wait_for_login_outcome(p: Page, sign_in_statuses: list[int]):
+def wait_for_login_outcome(p: Page, sign_in_log: SignInLog):
     signed_in = p.locator(SIGNED_IN_SELECTOR).first
     wrong_credentials_warning = p.locator(".infomsg", has_text="Invalid").first
 
-    try:
-        signed_in.or_(wrong_credentials_warning).first.wait_for(
-            state="visible", timeout=LOGIN_OUTCOME_TIMEOUT
-        )
-        sign_in_completed = True
-    except TimeoutError:
-        sign_in_completed = False
-
-    access_denied = HTTPStatus.FORBIDDEN in sign_in_statuses
+    sign_in_completed = _wait_for_sign_in_outcome(
+        signed_in, wrong_credentials_warning, LOGIN_OUTCOME_TIMEOUT
+    )
 
     if signed_in.is_visible():
-        if access_denied:
+        if sign_in_log.access_denied:
             logging.warning(
                 "PressReader sign-in returned 403 but the user is signed in"
             )
         return
 
-    if access_denied:
+    if sign_in_log.cloudflare_challenge and not sign_in_completed:
+        logging.warning(
+            "PressReader sign-in hit a Cloudflare challenge, "
+            "waiting for it to clear instead of treating it as access denied"
+        )
+        sign_in_completed = _wait_for_sign_in_outcome(
+            signed_in, wrong_credentials_warning, CLOUDFLARE_CHALLENGE_TIMEOUT
+        )
+
+        if signed_in.is_visible():
+            return
+
+    if sign_in_log.access_denied:
         NOTIFIER.send_message("Access denied to PressReader: sign-in returned 403")
         chromium.clean(debug_trace=True)
         sys.exit("Access denied to PressReader!")
+
+    if wrong_credentials_warning.is_visible():
+        chromium.clean(debug_trace=True)
+        NOTIFIER.send_message("Wrong Pressreader credentials!")
+        sys.exit("Login failed, please check your Pressreader credentials!")
+
+    if sign_in_log.cloudflare_challenge:
+        raise Exception(
+            "PressReader sign-in was blocked by a Cloudflare challenge and did not "
+            "complete within "
+            f"{(LOGIN_OUTCOME_TIMEOUT + CLOUDFLARE_CHALLENGE_TIMEOUT) // 1000}s"
+        )
 
     if not sign_in_completed:
         raise Exception(
@@ -200,25 +227,48 @@ def wait_for_login_outcome(p: Page, sign_in_statuses: list[int]):
             f"{LOGIN_OUTCOME_TIMEOUT // 1000}s"
         )
 
-    if wrong_credentials_warning.is_visible():
-        chromium.clean(debug_trace=True)
-        NOTIFIER.send_message("Wrong Pressreader credentials!")
-        sys.exit("Login failed, please check your Pressreader credentials!")
+
+def _wait_for_sign_in_outcome(
+    signed_in, wrong_credentials_warning, timeout: int
+) -> bool:
+    try:
+        signed_in.or_(wrong_credentials_warning).first.wait_for(
+            state="visible", timeout=timeout
+        )
+        return True
+    except TimeoutError:
+        return False
 
 
 def is_sign_in_response(r: Response) -> bool:
     return urlparse(r.url).path.lower().endswith(SIGN_IN_PATH_SUFFIX)
 
 
-def record_sign_in_response(r: Response, sign_in_statuses: list[int]) -> None:
-    if is_sign_in_response(r):
-        logging.debug(
-            "PressReader sign-in response %s from %s", r.status, urlparse(r.url).path
+def _is_cloudflare_challenge(r: Response) -> bool:
+    headers = getattr(r, "headers", {}) or {}
+    return str(headers.get("cf-mitigated", "")).lower() == "challenge"
+
+
+def record_sign_in_response(r: Response, sign_in_log: SignInLog) -> None:
+    if not is_sign_in_response(r):
+        return
+
+    logging.debug(
+        "PressReader sign-in response %s from %s", r.status, urlparse(r.url).path
+    )
+    sign_in_log.statuses.append(r.status)
+
+    if _is_cloudflare_challenge(r):
+        sign_in_log.cloudflare_challenge = True
+        logging.warning(
+            "PressReader sign-in returned a Cloudflare challenge (%s)",
+            urlparse(r.url).path,
         )
-        sign_in_statuses.append(r.status)
+    elif r.status == HTTPStatus.FORBIDDEN:
+        sign_in_log.access_denied = True
 
 
-def subscribe_to_login_event(p: Page) -> list[int]:
-    sign_in_statuses = []
-    p.on("response", lambda r: record_sign_in_response(r, sign_in_statuses))
-    return sign_in_statuses
+def subscribe_to_login_event(p: Page) -> SignInLog:
+    sign_in_log = SignInLog()
+    p.on("response", lambda r: record_sign_in_response(r, sign_in_log))
+    return sign_in_log

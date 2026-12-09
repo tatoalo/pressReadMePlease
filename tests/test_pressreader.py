@@ -7,6 +7,7 @@ from src.chromium import Chromium
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from src.pressreader import (
+    SignInLog,
     is_sign_in_response,
     login_pressreader,
     logout_pressreader,
@@ -62,11 +63,42 @@ class TestPressreader(TestCase):
                 url, lambda route: route.fulfill(status=HTTPStatus.FORBIDDEN)
             )
 
-        sign_in_statuses = subscribe_to_login_event(self.page)
+        sign_in_log = subscribe_to_login_event(self.page)
         for url in sign_in_urls:
             self.page.goto(url)
 
-        assert sign_in_statuses == [HTTPStatus.FORBIDDEN, HTTPStatus.FORBIDDEN]
+        assert sign_in_log.statuses == [HTTPStatus.FORBIDDEN, HTTPStatus.FORBIDDEN]
+        assert sign_in_log.access_denied is True
+        assert sign_in_log.cloudflare_challenge is False
+        global_notifier_mock.send_message.assert_not_called()
+        chromium_mock.clean.assert_not_called()
+
+    @mock.patch("src.pressreader.NOTIFIER")
+    @mock.patch("src.pressreader.chromium")
+    def test_cloudflare_challenge_sign_in_is_not_recorded_as_access_denied(
+        self, chromium_mock, global_notifier_mock
+    ):
+        sign_in_urls = (
+            "https://ingress.pressreader.com/services/auth/Signin",
+            "https://www.pressreader.com/authentication/v1/signIn",
+        )
+        for url in sign_in_urls:
+            self.page.route(
+                url,
+                lambda route: route.fulfill(
+                    status=HTTPStatus.FORBIDDEN,
+                    headers={"cf-mitigated": "challenge"},
+                    body="<title>Just a moment...</title>",
+                ),
+            )
+
+        sign_in_log = subscribe_to_login_event(self.page)
+        for url in sign_in_urls:
+            self.page.goto(url)
+
+        assert sign_in_log.statuses == [HTTPStatus.FORBIDDEN, HTTPStatus.FORBIDDEN]
+        assert sign_in_log.cloudflare_challenge is True
+        assert sign_in_log.access_denied is False
         global_notifier_mock.send_message.assert_not_called()
         chromium_mock.clean.assert_not_called()
 
@@ -75,10 +107,12 @@ class TestPressreader(TestCase):
             "**/catalog", lambda route: route.fulfill(status=HTTPStatus.FORBIDDEN)
         )
 
-        sign_in_statuses = subscribe_to_login_event(self.page)
+        sign_in_log = subscribe_to_login_event(self.page)
         self.page.goto("https://www.pressreader.com/catalog")
 
-        assert sign_in_statuses == []
+        assert sign_in_log.statuses == []
+        assert sign_in_log.access_denied is False
+        assert sign_in_log.cloudflare_challenge is False
 
     @mock.patch("src.pressreader.LOGIN_OUTCOME_TIMEOUT", 500)
     @mock.patch("src.pressreader.NOTIFIER")
@@ -92,7 +126,10 @@ class TestPressreader(TestCase):
         self.page.set_content("<div>Something went wrong</div>")
 
         with self.assertRaises(SystemExit) as raised:
-            wait_for_login_outcome(self.page, [HTTPStatus.FORBIDDEN])
+            wait_for_login_outcome(
+                self.page,
+                SignInLog(statuses=[HTTPStatus.FORBIDDEN], access_denied=True),
+            )
 
         assert raised.exception.code == "Access denied to PressReader!"
         global_notifier_mock.send_message.assert_called_once()
@@ -111,7 +148,13 @@ class TestPressreader(TestCase):
         self.page.set_content("<span class='userphoto-title'>AB</span>")
 
         with self.assertLogs(level="WARNING") as logs:
-            wait_for_login_outcome(self.page, [HTTPStatus.OK, HTTPStatus.FORBIDDEN])
+            wait_for_login_outcome(
+                self.page,
+                SignInLog(
+                    statuses=[HTTPStatus.OK, HTTPStatus.FORBIDDEN],
+                    access_denied=True,
+                ),
+            )
 
         assert "403" in logs.output[0]
         global_notifier_mock.send_message.assert_not_called()
@@ -133,9 +176,11 @@ class TestPressreader(TestCase):
         call_names = [name for name, _, _ in page.mock_calls]
         assert call_names.index("on") < call_names.index("submit_button.click")
         assert page.on.call_args.args[0] == "response"
-        sign_in_statuses = wait_for_login_outcome_mock.call_args.args[1]
-        wait_for_login_outcome_mock.assert_called_once_with(page, sign_in_statuses)
-        assert sign_in_statuses == []
+        sign_in_log = wait_for_login_outcome_mock.call_args.args[1]
+        wait_for_login_outcome_mock.assert_called_once_with(page, sign_in_log)
+        assert sign_in_log.statuses == []
+        assert sign_in_log.access_denied is False
+        assert sign_in_log.cloudflare_challenge is False
 
     @mock.patch("src.pressreader.NOTIFIER")
     @mock.patch("src.pressreader.chromium")
@@ -301,7 +346,7 @@ class TestPressreader(TestCase):
     ):
         self.page.set_content("<span class='userphoto-title'>AB</span>")
 
-        wait_for_login_outcome(self.page, [HTTPStatus.OK])
+        wait_for_login_outcome(self.page, SignInLog(statuses=[HTTPStatus.OK]))
 
         chromium_mock.clean.assert_not_called()
         global_notifier_mock.send_message.assert_not_called()
@@ -314,7 +359,7 @@ class TestPressreader(TestCase):
         self.page.set_content("<div class='infomsg'>Invalid username or password</div>")
 
         with self.assertRaises(SystemExit):
-            wait_for_login_outcome(self.page, [])
+            wait_for_login_outcome(self.page, SignInLog())
 
         chromium_mock.clean.assert_called_once_with(debug_trace=True)
         global_notifier_mock.send_message.assert_called_once_with(
@@ -333,9 +378,31 @@ class TestPressreader(TestCase):
         )
 
         with self.assertRaises(Exception) as raised:
-            wait_for_login_outcome(self.page, [HTTPStatus.OK])
+            wait_for_login_outcome(self.page, SignInLog(statuses=[HTTPStatus.OK]))
 
         assert "sign-in did not complete" in str(raised.exception)
+        global_notifier_mock.send_message.assert_not_called()
+        chromium_mock.clean.assert_not_called()
+
+    @mock.patch("src.pressreader.CLOUDFLARE_CHALLENGE_TIMEOUT", 500)
+    @mock.patch("src.pressreader.LOGIN_OUTCOME_TIMEOUT", 500)
+    @mock.patch("src.pressreader.NOTIFIER")
+    @mock.patch("src.pressreader.chromium")
+    def test_login_outcome_waits_on_cloudflare_challenge(
+        self, chromium_mock, global_notifier_mock
+    ):
+        self.page.set_content("<title>Just a moment...</title>")
+
+        with self.assertRaises(Exception) as raised:
+            wait_for_login_outcome(
+                self.page,
+                SignInLog(
+                    statuses=[HTTPStatus.FORBIDDEN],
+                    cloudflare_challenge=True,
+                ),
+            )
+
+        assert "Cloudflare challenge" in str(raised.exception)
         global_notifier_mock.send_message.assert_not_called()
         chromium_mock.clean.assert_not_called()
 

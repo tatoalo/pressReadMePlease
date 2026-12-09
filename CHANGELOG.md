@@ -1,5 +1,10 @@
 # Changelog
 
+## [v4.0.1] - 2026-12-09
+
+- 🔧 Chrome identity addition
+- 🔧 Detect `cf-mitigated: challenge` sign-in responses
+
 ## [v4.0.0] - 2026-11-25
 
 - ⚡ 4.2x faster happy path
@@ -264,6 +269,12 @@
 
 - Released last supported Selenium-based docker image
 
+[v4.0.1]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v4.0.1
+[v4.0.0]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v4.0.0
+[v3.3.1]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v3.3.1
+[v3.3.0]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v3.3.0
+[v3.2.3]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v3.2.3
+[v3.2.2]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v3.2.2
 [v3.2.1]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v3.2.1
 [v3.2.0]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v3.2.0
 [v3.1.15]: https://github.com/tatoalo/pressReadMePlease/releases/tag/v3.1.15
