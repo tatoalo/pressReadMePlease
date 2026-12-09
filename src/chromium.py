@@ -22,7 +22,12 @@ class Chromium(object):
         self.trace = trace
         self.playwright = sync_playwright().start()
         self.browser = self.playwright.chromium.launch(headless=headless)
-        self.context = self.browser.new_context(locale="en-GB")
+        user_agent, client_hints = self._desktop_chrome_identity(self.browser.version)
+        self.context = self.browser.new_context(
+            locale="en-GB",
+            user_agent=user_agent,
+            extra_http_headers=client_hints,
+        )
         self.context.clear_cookies()
 
         self.notifier = notifier
@@ -31,6 +36,24 @@ class Chromium(object):
         self.context.set_default_timeout(self.timeout)
         if self.trace:
             self.context.tracing.start(screenshots=True, snapshots=True)
+
+    @staticmethod
+    def _desktop_chrome_identity(version: str) -> tuple[str, dict[str, str]]:
+        """Return a desktop Chrome UA and client hints matching the browser build."""
+        major = version.split(".")[0]
+        user_agent = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        )
+        client_hints = {
+            "sec-ch-ua": (
+                f'"Chromium";v="{major}", "Not=A?Brand";v="8", '
+                f'"Google Chrome";v="{major}"'
+            ),
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Linux"',
+        }
+        return user_agent, client_hints
 
     def __new__(
         cls,
