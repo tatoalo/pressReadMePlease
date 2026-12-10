@@ -13,7 +13,7 @@ dependencies = [
     "tomlkit==0.15.3",
     "urllib3==2.8.0",
     "certifi==2026.11.20",
-    "logfire==6.0.1",
+    "logfire==6.2.0",
 ]
 
 [dependency-groups]
