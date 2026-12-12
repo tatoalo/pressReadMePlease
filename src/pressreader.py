@@ -15,6 +15,7 @@ chromium = None
 SIGNED_IN_SELECTOR = ".userphoto-title"
 PUBLICATION_BUTTON_SELECTOR = "xpath=//label[@data-bind='click: selectTitle']"
 SIGN_IN_PATH_SUFFIX = "/signin"
+SIGN_IN_SUBMIT_SELECTOR = "xpath=//div[@class='pop-group']/a[@role='link']"
 
 UNCONFIRMED_ACCESS_MESSAGE = (
     "PressReader access could not be confirmed: "
@@ -22,7 +23,7 @@ UNCONFIRMED_ACCESS_MESSAGE = (
 )
 
 LOGIN_OUTCOME_TIMEOUT = 15000
-CLOUDFLARE_CHALLENGE_TIMEOUT = 15000
+CLOUDFLARE_RETRY_DELAYS = (30000, 60000, 120000)
 ACCESS_COUNTDOWN_TIMEOUT = 5000
 HOTSPOT_DIALOG_TIMEOUT = 2000
 LOGOUT_TIMEOUT = 5000
@@ -78,9 +79,7 @@ def login_pressreader(p: Page, pressreader_auth: tuple[str, str]):
     if stay_signed_in_checkbox.is_checked():
         stay_signed_in_checkbox.click()
 
-    submit_button = p.wait_for_selector(
-        "xpath=//div[@class='pop-group']/a[@role='link']"
-    )
+    submit_button = p.wait_for_selector(SIGN_IN_SUBMIT_SELECTOR)
     sign_in_log = subscribe_to_login_event(p)
     submit_button.click()
 
@@ -185,24 +184,32 @@ def wait_for_login_outcome(p: Page, sign_in_log: SignInLog):
         signed_in, wrong_credentials_warning, LOGIN_OUTCOME_TIMEOUT
     )
 
+    attempts = 1
+    for delay in CLOUDFLARE_RETRY_DELAYS:
+        if sign_in_completed or not sign_in_log.cloudflare_challenge:
+            break
+
+        logging.warning(
+            "PressReader sign-in hit a Cloudflare challenge, retrying in %ss "
+            "(retry %s of %s)",
+            delay // 1000,
+            attempts,
+            len(CLOUDFLARE_RETRY_DELAYS),
+        )
+        p.wait_for_timeout(delay)
+        sign_in_log.cloudflare_challenge = False
+        p.locator(SIGN_IN_SUBMIT_SELECTOR).first.click()
+        attempts += 1
+        sign_in_completed = _wait_for_sign_in_outcome(
+            signed_in, wrong_credentials_warning, LOGIN_OUTCOME_TIMEOUT
+        )
+
     if signed_in.is_visible():
         if sign_in_log.access_denied:
             logging.warning(
                 "PressReader sign-in returned 403 but the user is signed in"
             )
         return
-
-    if sign_in_log.cloudflare_challenge and not sign_in_completed:
-        logging.warning(
-            "PressReader sign-in hit a Cloudflare challenge, "
-            "waiting for it to clear instead of treating it as access denied"
-        )
-        sign_in_completed = _wait_for_sign_in_outcome(
-            signed_in, wrong_credentials_warning, CLOUDFLARE_CHALLENGE_TIMEOUT
-        )
-
-        if signed_in.is_visible():
-            return
 
     if sign_in_log.access_denied:
         NOTIFIER.send_message("Access denied to PressReader: sign-in returned 403")
@@ -216,9 +223,8 @@ def wait_for_login_outcome(p: Page, sign_in_log: SignInLog):
 
     if sign_in_log.cloudflare_challenge:
         raise Exception(
-            "PressReader sign-in was blocked by a Cloudflare challenge and did not "
-            "complete within "
-            f"{(LOGIN_OUTCOME_TIMEOUT + CLOUDFLARE_CHALLENGE_TIMEOUT) // 1000}s"
+            "PressReader sign-in was blocked by a Cloudflare challenge "
+            f"on all {attempts} attempts"
         )
 
     if not sign_in_completed:
