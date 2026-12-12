@@ -1,5 +1,9 @@
 # Changelog
 
+## [v4.0.2] - 2026-12-12
+
+- 🔧 Retry the PressReader sign-in when Cloudflare challenges it
+
 ## [v4.0.1] - 2026-12-09
 
 - 🔧 Chrome identity addition

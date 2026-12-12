@@ -384,27 +384,87 @@ class TestPressreader(TestCase):
         global_notifier_mock.send_message.assert_not_called()
         chromium_mock.clean.assert_not_called()
 
-    @mock.patch("src.pressreader.CLOUDFLARE_CHALLENGE_TIMEOUT", 500)
+    @mock.patch("src.pressreader.CLOUDFLARE_RETRY_DELAYS", (100, 100))
     @mock.patch("src.pressreader.LOGIN_OUTCOME_TIMEOUT", 500)
     @mock.patch("src.pressreader.NOTIFIER")
     @mock.patch("src.pressreader.chromium")
-    def test_login_outcome_waits_on_cloudflare_challenge(
+    def test_login_outcome_retries_sign_in_after_cloudflare_challenge(
         self, chromium_mock, global_notifier_mock
     ):
-        self.page.set_content("<title>Just a moment...</title>")
+        sign_in_requests = self._serve_sign_in_dialog(challenged_requests=1)
+        sign_in_log = subscribe_to_login_event(self.page)
+        self.page.click("a[role='link']")
 
-        with self.assertRaises(Exception) as raised:
-            wait_for_login_outcome(
-                self.page,
-                SignInLog(
-                    statuses=[HTTPStatus.FORBIDDEN],
-                    cloudflare_challenge=True,
-                ),
-            )
+        with self.assertLogs(level="WARNING") as logs:
+            wait_for_login_outcome(self.page, sign_in_log)
 
-        assert "Cloudflare challenge" in str(raised.exception)
+        assert len(sign_in_requests) == 2
+        assert sign_in_log.statuses == [HTTPStatus.FORBIDDEN, HTTPStatus.OK]
+        assert sign_in_log.cloudflare_challenge is False
+        assert any("retry 1 of 2" in line for line in logs.output)
         global_notifier_mock.send_message.assert_not_called()
         chromium_mock.clean.assert_not_called()
+
+    @mock.patch("src.pressreader.CLOUDFLARE_RETRY_DELAYS", (100, 100))
+    @mock.patch("src.pressreader.LOGIN_OUTCOME_TIMEOUT", 500)
+    @mock.patch("src.pressreader.NOTIFIER")
+    @mock.patch("src.pressreader.chromium")
+    def test_login_outcome_fails_when_cloudflare_challenges_every_attempt(
+        self, chromium_mock, global_notifier_mock
+    ):
+        sign_in_requests = self._serve_sign_in_dialog(challenged_requests=3)
+        sign_in_log = subscribe_to_login_event(self.page)
+        self.page.click("a[role='link']")
+
+        with self.assertRaises(Exception) as raised:
+            wait_for_login_outcome(self.page, sign_in_log)
+
+        assert "Cloudflare challenge on all 3 attempts" in str(raised.exception)
+        assert len(sign_in_requests) == 3
+        assert sign_in_log.access_denied is False
+        global_notifier_mock.send_message.assert_not_called()
+        chromium_mock.clean.assert_not_called()
+
+    @mock.patch("src.pressreader.CLOUDFLARE_RETRY_DELAYS", (100, 100))
+    @mock.patch("src.pressreader.LOGIN_OUTCOME_TIMEOUT", 500)
+    @mock.patch("src.pressreader.NOTIFIER")
+    @mock.patch("src.pressreader.chromium")
+    def test_login_outcome_does_not_retry_without_cloudflare_challenge(
+        self, chromium_mock, global_notifier_mock
+    ):
+        sign_in_requests = self._serve_sign_in_dialog(challenged_requests=0)
+
+        with self.assertRaises(Exception) as raised:
+            wait_for_login_outcome(self.page, SignInLog(statuses=[HTTPStatus.OK]))
+
+        assert "sign-in did not complete" in str(raised.exception)
+        assert sign_in_requests == []
+
+    def _serve_sign_in_dialog(self, challenged_requests: int) -> list[str]:
+        sign_in_url = "https://www.pressreader.com/authentication/v1/signIn"
+        sign_in_requests = []
+
+        def answer_sign_in(route):
+            sign_in_requests.append(route.request.url)
+            headers = {"access-control-allow-origin": "*"}
+            if len(sign_in_requests) <= challenged_requests:
+                route.fulfill(
+                    status=HTTPStatus.FORBIDDEN,
+                    headers={**headers, "cf-mitigated": "challenge"},
+                    body="<title>Just a moment...</title>",
+                )
+            else:
+                route.fulfill(status=HTTPStatus.OK, headers=headers, body="{}")
+
+        self.page.route(sign_in_url, answer_sign_in)
+        self.addCleanup(self.page.unroute, sign_in_url, answer_sign_in)
+        self.page.set_content(
+            "<div class='pop-group'><a role='link' onclick=\""
+            f"fetch('{sign_in_url}').then(r => {{ if (r.ok) document.body"
+            ".insertAdjacentHTML('beforeend', '<span class=userphoto-title>AB</span>')"
+            ' })">Sign in</a></div>'
+        )
+        return sign_in_requests
 
 
 class TestUtilities(TestCase):
