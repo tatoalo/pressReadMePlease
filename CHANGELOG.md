@@ -1,5 +1,9 @@
 # Changelog
 
+## [v4.0.3] - 2026-12-13
+
+- 🔧 Retry the PressReader sign-in when the request fails without a response
+
 ## [v4.0.2] - 2026-12-12
 
 - 🔧 Retry the PressReader sign-in when Cloudflare challenges it

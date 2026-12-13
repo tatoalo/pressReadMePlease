@@ -102,6 +102,20 @@ class TestPressreader(TestCase):
         global_notifier_mock.send_message.assert_not_called()
         chromium_mock.clean.assert_not_called()
 
+    def test_failed_sign_in_request_is_recorded(self):
+        sign_in_url = "https://ingress.pressreader.com/services/auth/Signin"
+        self.page.route(sign_in_url, lambda route: route.abort("failed"))
+
+        sign_in_log = subscribe_to_login_event(self.page)
+        with self.page.expect_event("requestfailed"):
+            self.page.evaluate("url => fetch(url).catch(() => null)", sign_in_url)
+
+        assert sign_in_log.request_failed is True
+        assert sign_in_log.blocked is True
+        assert sign_in_log.statuses == []
+        assert sign_in_log.access_denied is False
+        assert sign_in_log.cloudflare_challenge is False
+
     def test_access_forbidden_not_recorded_with_different_endpoint(self):
         self.page.route(
             "**/catalog", lambda route: route.fulfill(status=HTTPStatus.FORBIDDEN)
@@ -174,8 +188,14 @@ class TestPressreader(TestCase):
         login_pressreader.__wrapped__(page, ("username", "password"))
 
         call_names = [name for name, _, _ in page.mock_calls]
-        assert call_names.index("on") < call_names.index("submit_button.click")
-        assert page.on.call_args.args[0] == "response"
+        assert call_names.count("on") == 2
+        assert call_names.index("submit_button.click") > max(
+            index for index, name in enumerate(call_names) if name == "on"
+        )
+        assert [call.args[0] for call in page.on.call_args_list] == [
+            "response",
+            "requestfailed",
+        ]
         sign_in_log = wait_for_login_outcome_mock.call_args.args[1]
         wait_for_login_outcome_mock.assert_called_once_with(page, sign_in_log)
         assert sign_in_log.statuses == []
@@ -429,6 +449,47 @@ class TestPressreader(TestCase):
     @mock.patch("src.pressreader.LOGIN_OUTCOME_TIMEOUT", 500)
     @mock.patch("src.pressreader.NOTIFIER")
     @mock.patch("src.pressreader.chromium")
+    def test_login_outcome_retries_sign_in_after_failed_request(
+        self, chromium_mock, global_notifier_mock
+    ):
+        sign_in_requests = self._serve_sign_in_dialog(failed_requests=1)
+        sign_in_log = subscribe_to_login_event(self.page)
+        self.page.click("a[role='link']")
+
+        with self.assertLogs(level="WARNING") as logs:
+            wait_for_login_outcome(self.page, sign_in_log)
+
+        assert len(sign_in_requests) == 2
+        assert sign_in_log.statuses == [HTTPStatus.OK]
+        assert sign_in_log.request_failed is False
+        assert any("retry 1 of 2" in line for line in logs.output)
+        global_notifier_mock.send_message.assert_not_called()
+        chromium_mock.clean.assert_not_called()
+
+    @mock.patch("src.pressreader.CLOUDFLARE_RETRY_DELAYS", (100, 100))
+    @mock.patch("src.pressreader.LOGIN_OUTCOME_TIMEOUT", 500)
+    @mock.patch("src.pressreader.NOTIFIER")
+    @mock.patch("src.pressreader.chromium")
+    def test_login_outcome_fails_when_every_sign_in_request_fails(
+        self, chromium_mock, global_notifier_mock
+    ):
+        sign_in_requests = self._serve_sign_in_dialog(failed_requests=3)
+        sign_in_log = subscribe_to_login_event(self.page)
+        self.page.click("a[role='link']")
+
+        with self.assertRaises(Exception) as raised:
+            wait_for_login_outcome(self.page, sign_in_log)
+
+        assert "failed without a response on all 3 attempts" in str(raised.exception)
+        assert len(sign_in_requests) == 3
+        assert sign_in_log.statuses == []
+        global_notifier_mock.send_message.assert_not_called()
+        chromium_mock.clean.assert_not_called()
+
+    @mock.patch("src.pressreader.CLOUDFLARE_RETRY_DELAYS", (100, 100))
+    @mock.patch("src.pressreader.LOGIN_OUTCOME_TIMEOUT", 500)
+    @mock.patch("src.pressreader.NOTIFIER")
+    @mock.patch("src.pressreader.chromium")
     def test_login_outcome_does_not_retry_without_cloudflare_challenge(
         self, chromium_mock, global_notifier_mock
     ):
@@ -440,14 +501,18 @@ class TestPressreader(TestCase):
         assert "sign-in did not complete" in str(raised.exception)
         assert sign_in_requests == []
 
-    def _serve_sign_in_dialog(self, challenged_requests: int) -> list[str]:
+    def _serve_sign_in_dialog(
+        self, challenged_requests: int = 0, failed_requests: int = 0
+    ) -> list[str]:
         sign_in_url = "https://www.pressreader.com/authentication/v1/signIn"
         sign_in_requests = []
 
         def answer_sign_in(route):
             sign_in_requests.append(route.request.url)
             headers = {"access-control-allow-origin": "*"}
-            if len(sign_in_requests) <= challenged_requests:
+            if len(sign_in_requests) <= failed_requests:
+                route.abort("failed")
+            elif len(sign_in_requests) <= challenged_requests:
                 route.fulfill(
                     status=HTTPStatus.FORBIDDEN,
                     headers={**headers, "cf-mitigated": "challenge"},

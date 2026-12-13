@@ -4,7 +4,7 @@ from http import HTTPStatus
 from typing import Optional
 from urllib.parse import urlparse
 
-from playwright.sync_api import Page, Response, TimeoutError
+from playwright.sync_api import Page, Request, Response, TimeoutError
 
 from chromium import Chromium
 from error_handling import handle_errors
@@ -34,6 +34,11 @@ class SignInLog:
     statuses: list[int] = field(default_factory=list)
     access_denied: bool = False
     cloudflare_challenge: bool = False
+    request_failed: bool = False
+
+    @property
+    def blocked(self) -> bool:
+        return self.cloudflare_challenge or self.request_failed
 
 
 @handle_errors
@@ -186,18 +191,18 @@ def wait_for_login_outcome(p: Page, sign_in_log: SignInLog):
 
     attempts = 1
     for delay in CLOUDFLARE_RETRY_DELAYS:
-        if sign_in_completed or not sign_in_log.cloudflare_challenge:
+        if sign_in_completed or not sign_in_log.blocked:
             break
 
         logging.warning(
-            "PressReader sign-in hit a Cloudflare challenge, retrying in %ss "
-            "(retry %s of %s)",
+            "PressReader sign-in was blocked, retrying in %ss (retry %s of %s)",
             delay // 1000,
             attempts,
             len(CLOUDFLARE_RETRY_DELAYS),
         )
         p.wait_for_timeout(delay)
         sign_in_log.cloudflare_challenge = False
+        sign_in_log.request_failed = False
         p.locator(SIGN_IN_SUBMIT_SELECTOR).first.click()
         attempts += 1
         sign_in_completed = _wait_for_sign_in_outcome(
@@ -227,6 +232,12 @@ def wait_for_login_outcome(p: Page, sign_in_log: SignInLog):
             f"on all {attempts} attempts"
         )
 
+    if sign_in_log.request_failed:
+        raise Exception(
+            "PressReader sign-in request failed without a response "
+            f"on all {attempts} attempts"
+        )
+
     if not sign_in_completed:
         raise Exception(
             "PressReader sign-in did not complete within "
@@ -246,7 +257,7 @@ def _wait_for_sign_in_outcome(
         return False
 
 
-def is_sign_in_response(r: Response) -> bool:
+def is_sign_in_response(r: Request | Response) -> bool:
     return urlparse(r.url).path.lower().endswith(SIGN_IN_PATH_SUFFIX)
 
 
@@ -274,7 +285,20 @@ def record_sign_in_response(r: Response, sign_in_log: SignInLog) -> None:
         sign_in_log.access_denied = True
 
 
+def record_sign_in_failure(r: Request, sign_in_log: SignInLog) -> None:
+    if not is_sign_in_response(r):
+        return
+
+    sign_in_log.request_failed = True
+    logging.warning(
+        "PressReader sign-in request failed (%s): %s",
+        urlparse(r.url).path,
+        r.failure,
+    )
+
+
 def subscribe_to_login_event(p: Page) -> SignInLog:
     sign_in_log = SignInLog()
     p.on("response", lambda r: record_sign_in_response(r, sign_in_log))
+    p.on("requestfailed", lambda r: record_sign_in_failure(r, sign_in_log))
     return sign_in_log
