@@ -11,7 +11,7 @@ dependencies = [
     "pydantic==2.14.4",
     "requests==2.34.2",
     "tomlkit==0.15.3",
-    "urllib3==2.8.0",
+    "urllib3==2.8.1",
     "certifi==2026.11.20",
     "logfire==6.0.1",
 ]
